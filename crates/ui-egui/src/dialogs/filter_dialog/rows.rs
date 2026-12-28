@@ -44,6 +44,7 @@ pub(crate) const REPLACE_COLOR: &str = "image.adjustments.replaceColor";
 pub(crate) const RADIAL_BLUR: &str = "filter.blur.radialBlur";
 const MEZZOTINT: &str = "filter.pixelate.mezzotint";
 const HDR_TONING: &str = "image.adjustments.hdrToning";
+const DIFFUSE: &str = "filter.stylize.diffuse";
 const EXTRUDE: &str = "filter.stylize.extrude";
 /// The note HDR Toning shows in place of options for Highlight Compression and Equalize Histogram (#14725).
 const HDR_NO_OPTIONS: &str = "__hdrNoOptions";
@@ -70,10 +71,12 @@ pub(crate) fn custom_rows(app: &mut PhotocraftApp, command: &str, params: &mut V
         INDEXED_COLOR => indexed_color(app, params),
         LENS_BLUR => lens_blur(app, params),
         MATCH_COLOR => match_color(app, params),
+        photocraft_engine::lens_cmds::LENS => lens_correction(params),
         COLOR_LOOKUP => color_lookup(app, params),
         REPLACE_COLOR => replace_color(app, params),
         RADIAL_BLUR => radial_blur(params),
         HDR_TONING => hdr_toning(params),
+        DIFFUSE => diffuse(params),
         EXTRUDE => extrude(params),
         DE_INTERLACE => de_interlace(params),
         "filter.stylize.tiles" => tiles(params),
@@ -85,6 +88,7 @@ pub(crate) fn custom_rows(app: &mut PhotocraftApp, command: &str, params: &mut V
             }
         }
         MEZZOTINT => mezzotint(params),
+        "filter.noise.addNoise" => add_noise(params),
         _ => {}
     }
     // Which space a Blur Gallery filter's pins are in (Path Blur's included) is the dialog's own business, not a row
@@ -105,6 +109,46 @@ fn tiles(params: &mut [Param]) {
             "fill" => p.label = Label::from(tl!("Fill Empty Area With")),
             _ => {}
         }
+    }
+}
+
+/// Lens Correction's texts as the reference shows them (#30729), and Edge's choices in its order, opening on
+/// Transparency. The dialog has no Vignette group, so its two fields say they belong to the vignette and are not taken
+/// for the Vignette check box. Profile and Focal Length were not measured and keep their texts; the keys stay.
+fn lens_correction(params: &mut [Param]) {
+    for p in params.iter_mut() {
+        p.label = Label::from(match p.key.as_str() {
+            "correctDistortion" => tl!("Geometric Distortion"),
+            "correctCA" => tl!("Chromatic Aberration"),
+            "correctVignette" => tl!("Vignette"),
+            "autoScale" => tl!("Auto Scale Image"),
+            "edge" => tl!("Edge"),
+            "distortion" => tl!("Remove Distortion"),
+            "redCyan" => tl!("Fix Red/Cyan Fringe"),
+            "blueYellow" => tl!("Fix Blue/Yellow Fringe"),
+            "vignetteAmount" => tl!("Vignette Amount"),
+            "vignetteMidpoint" => tl!("Vignette Midpoint"),
+            "vertical" => tl!("Vertical Perspective"),
+            "horizontal" => tl!("Horizontal Perspective"),
+            "angle" => tl!("Angle"),
+            "scale" => {
+                p.unit = Some(super::UnitKind::Percent);
+                tl!("Scale")
+            }
+            _ => continue,
+        });
+    }
+    let edges = menu([
+        ("edgeExtension", Label::from(tl!("Edge Extension"))),
+        ("transparency", Label::from(tl!("Transparency"))),
+        ("black", Label::from(tl!("Black Color"))),
+        ("white", Label::from(tl!("White Color"))),
+    ]);
+    relist(params, "edge", edges, &[]);
+    if let Some(edge) = row(params, "edge")
+        && let ParamKind::Choice { default, .. } = &mut edge.kind
+    {
+        *default = Some("transparency".into());
     }
 }
 
@@ -138,6 +182,20 @@ fn retype(params: &mut [Param], key: &str, kind: impl FnOnce(&ParamKind) -> Para
     }
 }
 
+// --- Diffuse ---------------------------------------------------------------------------------------------------
+
+/// Mode is a group of radio buttons, so all four are visible and one click apart (#29472).
+fn diffuse(params: &mut [Param]) {
+    let Some(p) = row(params, "mode") else { return };
+    let options = vec![
+        ("normal".to_owned(), Label::from(tl!("Normal"))),
+        ("darkenOnly".to_owned(), Label::from(tl!("Darken Only"))),
+        ("lightenOnly".to_owned(), Label::from(tl!("Lighten Only"))),
+        ("anisotropic".to_owned(), Label::from(tl!("Anisotropic"))),
+    ];
+    *p = Param::new("mode", Label::from(tl!("Mode")), ParamKind::radio(options, Some("normal".to_owned())));
+}
+
 // --- Extrude ---------------------------------------------------------------------------------------------------
 
 fn extrude(params: &mut [Param]) {
@@ -153,6 +211,17 @@ fn extrude(params: &mut [Param]) {
     }
     if let Some(p) = row(params, "depthMode") {
         *p = p.clone().options_in_row().beside_previous();
+    }
+}
+
+// --- Add Noise -------------------------------------------------------------------------------------------------
+
+/// Add Noise's Distribution as a titled radio group, Uniform then Gaussian, where the reference shows it (#27292). The
+/// values stay `uniform` and `gaussian`, and Uniform opens when nothing is remembered.
+fn add_noise(params: &mut [Param]) {
+    let options = vec![("uniform".to_owned(), Label::from(tl!("Uniform"))), ("gaussian".to_owned(), Label::from(tl!("Gaussian")))];
+    if let Some(p) = row(params, "distribution") {
+        *p = Param::new("distribution", Label::from(tl!("Distribution")), ParamKind::radio(options, Some("uniform".to_owned())));
     }
 }
 
@@ -964,13 +1033,13 @@ fn hdr_toning(params: &mut Vec<Param>) {
 
 // --- Radial Blur -----------------------------------------------------------------------------------------------
 
-/// Radial Blur's centre is one point row, shown for the zoom method. `centerX` and `centerY` stay the command's
-/// keys; the family splits the point back into them.
+/// Radial Blur's centre is one point row, shown for both methods (Spin and Zoom). `centerX` and `centerY` stay the
+/// command's keys; the family splits the point back into them.
 fn radial_blur(params: &mut Vec<Param>) {
     let at = params.iter().position(|p| p.key == "centerX").unwrap_or(params.len());
     params.retain(|p| !matches!(p.key.as_str(), "centerX" | "centerY"));
     // Point rows store percentages. The command uses fractions, with the same midpoint.
-    let centre = Param::new("center", Label::from(tl!("Center")), ParamKind::point([50.0, 50.0])).visible_when("method", "zoom");
+    let centre = Param::new("center", Label::from(tl!("Center")), ParamKind::point([50.0, 50.0]));
     params.insert(at.min(params.len()), centre);
 }
 

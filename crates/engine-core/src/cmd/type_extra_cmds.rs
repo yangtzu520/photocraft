@@ -338,6 +338,37 @@ fn set_orientation(s: &mut Session, p: &Value, o: Orientation) -> Result<Value> 
     Ok(json!({"orientation": if o == Orientation::Vertical { "vertical" } else { "horizontal" }}))
 }
 
+/// The precondition of Type › Orientation: a selected type layer, which isn't a single one with Lock All of its own
+/// (#32350). A locked layer among several (a pixel layer selected with it counts), and a Lock All that comes from a
+/// group, stay enabled and are refused when the command is called ([`orientation_lock_refusal`] with a floating
+/// selection, else the run).
+fn has_orientation_target(s: &Session) -> std::result::Result<(), String> {
+    let ids = format_targets(s, &Value::Null).map_err(|e| e.to_string())?;
+    let st = s.active().ok_or("no document open")?;
+    let doc = &st.doc;
+    // The whole selection, not only its type layers: `format_targets` drops a pixel layer selected with them.
+    match (ids.as_slice(), st.selected_layers()) {
+        ([only], [selected]) if only == selected && doc.layer(*only).is_some_and(|l| l.locks.all) => check_text_unlocked(doc, *only).map_err(|e| e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// The lock refusal of a Type › Orientation run with `p`, for a check before a floating selection
+/// drops: a call naming its layers, a locked layer among several and a group's Lock All pass the
+/// precondition, so only the run would stop them. `Ok` for other commands.
+pub(crate) fn orientation_lock_refusal(s: &Session, id: &str, p: &Value) -> Result<()> {
+    if !matches!(id, "type.orientation.horizontal" | "type.orientation.vertical") {
+        return Ok(());
+    }
+    let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+    // A layer the document doesn't have is reported with the layers it does have, as a run reports it (#5058).
+    let ids = format_targets(s, p).map_err(|e| match e {
+        EngineError::NoLayer(id) => EngineError::UnknownLayer { id, known: crate::commands::layer_listing(doc) },
+        e => e,
+    })?;
+    ids.iter().try_for_each(|layer| check_text_unlocked(doc, *layer))
+}
+
 // ---------- point ⇄ paragraph ----------
 
 /// The widest full line advance plus the indents that the box layouter deducts from it.
@@ -1050,6 +1081,24 @@ fn detach_from_path(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- warp ----------
 
+/// Why Warp Text refuses the layers `p` targets: one of them has its position locked (#32434). The dialog's alert and
+/// the command say the same. A position lock held by an enclosing group and a warp of the text being edited aren't
+/// measured and pass. Lock All alone passes too: the run refuses it on its own.
+pub fn warp_text_refusal(s: &Session, p: &Value) -> Option<&'static str> {
+    let ids = format_targets(s, p).ok()?;
+    let doc = &s.active()?.doc;
+    if !ids.iter().any(|id| Some(*id) != s.edited_text_layer && doc.layer(*id).is_some_and(|l| l.locks.position)) {
+        return None;
+    }
+    Some(if ids.len() > 1 { WARP_TEXT_ONE_LOCKED } else { WARP_TEXT_LOCKED })
+}
+
+/// [`warp_text_refusal`] for a single layer.
+pub const WARP_TEXT_LOCKED: &str = "Warp Text can't change this layer because the layer is locked.";
+
+/// [`warp_text_refusal`] for several layers.
+pub const WARP_TEXT_ONE_LOCKED: &str = "Warp Text can't change these layers because one of the layers is locked.";
+
 fn warp_text(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "type.warpText";
     let style = p.get("style").and_then(Value::as_str).unwrap_or("arc");
@@ -1064,6 +1113,9 @@ fn warp_text(s: &mut Session, p: &Value) -> Result<Value> {
         horizontal: p.get("orientation").and_then(Value::as_str) != Some("vertical"),
     });
     let out = json!({"warp": warp});
+    if let Some(message) = warp_text_refusal(s, p) {
+        return Err(EngineError::Other(message.into()));
+    }
     with_text_targets(s, p, "Warp Text", |t, _| {
         t.warp = warp.clone();
         Ok(())
@@ -1462,9 +1514,19 @@ fn has_japanese_format_target(s: &Session, tag: &str) -> std::result::Result<(),
 
 /// The precondition of Kana and Roman Italics for a call that lists its `"layers"`: judged on those
 /// layers, which are the ones the command writes, not on the selection (#18312 review). A call
-/// naming one `"layer"` is judged with that layer active (`explicit_layer_enabled`). `None` for
-/// other commands and calls.
+/// naming one `"layer"` is judged with that layer active (`explicit_layer_enabled`). An orientation
+/// call that names its layers is judged on the layers it names, not on the selection, and is not greyed by
+/// a lock (#32350): the run checks the locks of the layers it names, and `orientation_lock_refusal` checks them
+/// before a floating selection drops. A named layer the document doesn't have passes, so the run (or that check) reports
+/// it with the document's layers instead of a disabled command. `None` for other commands and calls.
 pub(crate) fn japanese_feature_enabled_with(id: &str, s: &Session, p: &Value) -> Option<std::result::Result<(), String>> {
+    if matches!(id, "type.orientation.horizontal" | "type.orientation.vertical") {
+        let named = ["layer", "layers"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()));
+        return named.then(|| match format_targets(s, p) {
+            Err(EngineError::NoLayer(_)) => Ok(()),
+            r => r.map(|_| ()).map_err(|e| e.to_string()),
+        });
+    }
     let tag = match id {
         "type.openType.kana" => KANA_FEATURE_TAG,
         "type.openType.romanItalics" => ROMAN_ITALIC_FEATURE_TAG,
@@ -1702,10 +1764,13 @@ pub fn missing_fonts(doc: &Document) -> Vec<String> {
     }
     let mut engine = photocraft_text::shared().lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<String> = Vec::new();
+    // Families listed so far, so a document of many distinct missing families does not rescan
+    // the list per run while holding the shared engine.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for t in layers {
         for r in t.char_runs() {
             if let Some(name) = missing_font_name(&mut engine.fonts, &r.style)
-                && !out.contains(&name)
+                && seen.insert(name.clone())
             {
                 out.push(name);
             }
@@ -1739,9 +1804,10 @@ pub fn missing_faces(doc: &Document) -> Vec<(String, String)> {
 pub fn missing_fonts_in_layer(t: &TextLayer) -> Vec<String> {
     let mut engine = photocraft_text::shared().lock().unwrap_or_else(|e| e.into_inner());
     let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for r in t.char_runs() {
         if let Some(name) = missing_font_name(&mut engine.fonts, &r.style)
-            && !out.contains(&name)
+            && seen.insert(name.clone())
         {
             out.push(name);
         }
@@ -2198,7 +2264,7 @@ fn plan_load(s: &Session, p: &Value) -> Result<Planned> {
 
 /// Whether the styles of `accepted` can be added to the active document and to every stored state
 /// [`add_styles_outside_history`] changes: an error when one of them has no free style id.
-fn check_ids_free(s: &Session, accepted: &TextStyles) -> Result<()> {
+pub fn check_ids_free(s: &Session, accepted: &TextStyles) -> Result<()> {
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let stored = st.history.documents().chain(st.type_steps.documents()).chain(crate::action_history::documents(s, st.doc.id));
     for styles in std::iter::once(&st.doc.text_styles).chain(stored.map(|doc| &doc.text_styles)) {
@@ -2395,12 +2461,16 @@ pub fn specs() -> Vec<CommandSpec> {
         spec!("type.antiAlias.smooth", "Smooth", &["Type", "Anti-Alias"], FP, has_format_target, |s, p| set_aa(s, p, AntiAlias::Smooth)),
         spec!("type.antiAlias.windowsLcd", "Windows LCD", &["Type", "Anti-Alias"], FP, has_format_target, |s, p| set_aa(s, p, AntiAlias::WindowsLcd)),
         spec!("type.antiAlias.windows", "Windows", &["Type", "Anti-Alias"], FP, has_format_target, |s, p| set_aa(s, p, AntiAlias::Windows)),
-        spec!("type.orientation.horizontal", "Horizontal", &["Type", "Orientation"], FP, has_format_target, |s, p| set_orientation(
+        spec!("type.orientation.horizontal", "Horizontal", &["Type", "Orientation"], FP, has_orientation_target, |s, p| set_orientation(
             s,
             p,
             Orientation::Horizontal
         )),
-        spec!("type.orientation.vertical", "Vertical", &["Type", "Orientation"], FP, has_format_target, |s, p| set_orientation(s, p, Orientation::Vertical)),
+        spec!("type.orientation.vertical", "Vertical", &["Type", "Orientation"], FP, has_orientation_target, |s, p| set_orientation(
+            s,
+            p,
+            Orientation::Vertical
+        )),
         spec!("type.openType.standardLigatures", "Standard Ligatures", &["Type", "OpenType"], OT, has_format_target, |s, p| toggle_opentype(s, p, "liga")),
         spec!("type.openType.contextualAlternates", "Contextual Alternates", &["Type", "OpenType"], OT, has_format_target, |s, p| toggle_opentype(
             s, p, "calt"
@@ -2599,6 +2669,10 @@ mod type_convert_paragraph_box_tests;
 mod type_convert_locked_layer_tests;
 
 #[cfg(test)]
+#[path = "warp_text_position_lock_tests.rs"]
+mod warp_text_position_lock_tests;
+
+#[cfg(test)]
 #[path = "type_convert_selected_layers_tests.rs"]
 mod type_convert_selected_layers_tests;
 
@@ -2700,6 +2774,10 @@ mod font_download;
 #[cfg(test)]
 #[path = "type_missing_fonts_download_tests.rs"]
 mod missing_fonts_download_tests;
+
+#[cfg(test)]
+#[path = "type_orientation_lock_tests.rs"]
+mod type_orientation_lock_tests;
 
 #[cfg(test)]
 #[path = "type_opentype_mixed_toggle_tests.rs"]
