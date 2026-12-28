@@ -70,6 +70,8 @@ mod lens_flare_data;
 pub mod liquify;
 pub mod magnetic;
 pub mod matting;
+#[cfg(test)]
+mod median_square_window_tests;
 mod noise;
 pub mod nonlocal;
 #[cfg(test)]
@@ -94,6 +96,8 @@ mod relight;
 pub mod remove;
 mod render;
 pub mod render2;
+#[cfg(test)]
+mod render2_flame_candle_tests;
 #[cfg(test)]
 mod render2_flame_direction_tests;
 #[cfg(test)]
@@ -2236,3 +2240,6 @@ mod tiles_grid_tests;
 mod clouds_cmyk_tests;
 #[cfg(test)]
 mod twirl_mapping_tests;
+
+#[cfg(test)]
+mod find_edges_transparency_tests;
