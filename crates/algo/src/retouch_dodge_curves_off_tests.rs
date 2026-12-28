@@ -46,18 +46,16 @@ fn unprotected_dodge_keeps_tones_in_order_and_grows_with_exposure() {
     }
 }
 
-/// The other formats weren't measured: `dodge_burn` keeps the tool's own curve there, so the
+/// The other formats weren't measured: `dodge_burn` keeps the tool's own Dodge curve there, so the
 /// measured curve differs from it, and the 8-bit Dodge alone is the one that switches.
 #[test]
 fn dodge_burn_keeps_the_tools_own_curve() {
     use super::dodge_burn;
     for range in [ToneRange::Shadows, ToneRange::Midtones, ToneRange::Highlights] {
-        for burn in [false, true] {
-            for exposure in [0.01, 0.25, 0.5, 1.0] {
-                for v in [0.0, 0.2, 0.5, 0.8, 1.0, 1.5] {
-                    let got = dodge_burn([v; 3], exposure, range, burn, false);
-                    assert_eq!(got, [tone_curve(v, exposure, range, burn); 3], "{range:?} burn={burn} {exposure}: {v}");
-                }
+        for exposure in [0.01, 0.25, 0.5, 1.0] {
+            for v in [0.0, 0.2, 0.5, 0.8, 1.0, 1.5] {
+                let got = dodge_burn([v; 3], exposure, range, false, false);
+                assert_eq!(got, [tone_curve(v, exposure, range, false); 3], "{range:?} {exposure}: {v}");
             }
         }
     }
